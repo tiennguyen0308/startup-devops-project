@@ -21,12 +21,6 @@ variables:
 - name: IMAGE_REPOSITORY
   value: flowershop
 
-- name: IMAGE_TAG
-  value: $(Build.BuildId)
-
-- name: IMAGE
-  value: $(HARBOR_URL)/$(HARBOR_PROJECT)/flowershop:$(Build.BuildId)
-
 - name: GITOPS_BRANCH
   value: main
 
