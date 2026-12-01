@@ -9,11 +9,326 @@ trigger:
 pool:
   vmImage: ubuntu-latest
 
-steps:
-- script: echo Hello, world!
-  displayName: 'Run a one-line script'
+# =====================================================
+# AZURE DEVSECOPS PIPELINE
+# Source -> SAST -> SCA -> Build -> Scan -> SBOM
+# -> Sign -> Harbor -> Approval -> GitOps -> Argo CD
+# =====================================================
 
-- script: |
-    echo Add other tasks to build, test, and deploy your project.
-    echo See https://aka.ms/yaml
-  displayName: 'Run a multi-line script'
+variables:
+- group: vg-devsecops
+
+- name: IMAGE_REPOSITORY
+  value: flowershop
+
+- name: IMAGE_TAG
+  value: $(Build.BuildId)
+
+- name: IMAGE
+  value: $(HARBOR_URL)/$(HARBOR_PROJECT)/flowershop:$(Build.BuildId)
+
+- name: GITOPS_BRANCH
+  value: main
+
+
+stages:
+
+# =====================================================
+# STAGE 1: SOURCE SECURITY + BUILD + CONTAINER SECURITY
+# =====================================================
+
+- stage: Build_Secure
+  displayName: "Build and Security Validation"
+
+  jobs:
+  - job: BuildAndScan
+    displayName: "DevSecOps Security Pipeline"
+
+    steps:
+
+    # -------------------------------------------------
+    # 1. CHECKOUT SOURCE
+    # -------------------------------------------------
+
+    - checkout: self
+      fetchDepth: 0
+
+    - bash: |
+        mkdir -p reports
+        echo "Starting DevSecOps pipeline"
+        echo "Commit: $(Build.SourceVersion)"
+      displayName: "Initialize pipeline"
+
+    # -------------------------------------------------
+    # 2. SECRET SCANNING - GITLEAKS
+    # -------------------------------------------------
+
+    - bash: |
+        set +e
+
+        docker run --rm \
+          -v "$(Build.SourcesDirectory):/src" \
+          zricethezav/gitleaks:v8.24.2 \
+          detect \
+          --source /src \
+          --redact \
+          --exit-code 1 \
+          --report-format json \
+          --report-path /src/reports/gitleaks.json
+
+        RC=$?
+
+        if [ "$RC" -ne 0 ]; then
+          echo "Gitleaks detected secrets or encountered an error"
+          exit 1
+        fi
+      displayName: "Secret Scanning - Gitleaks"
+
+    # -------------------------------------------------
+    # 3. SAST - SEMGREP
+    # -------------------------------------------------
+
+    - bash: |
+        docker run --rm \
+          -v "$(Build.SourcesDirectory):/src" \
+          -w /src \
+          semgrep/semgrep:1.100.0 \
+          semgrep scan \
+          --config auto \
+          --error \
+          --json \
+          --output reports/semgrep.json \
+          .
+      displayName: "SAST - Semgrep"
+
+    # -------------------------------------------------
+    # 4. SCA + FILESYSTEM SCAN - TRIVY
+    # -------------------------------------------------
+
+    - bash: |
+        docker run --rm \
+          -v "$(Build.SourcesDirectory):/src" \
+          aquasec/trivy:0.58.1 \
+          fs \
+          --scanners vuln,misconfig,secret \
+          --severity HIGH,CRITICAL \
+          --exit-code 1 \
+          --format json \
+          --output /src/reports/trivy-fs.json \
+          /src
+      displayName: "SCA and IaC Scan - Trivy FS"
+
+    # -------------------------------------------------
+    # 5. DOCKER BUILD
+    # -------------------------------------------------
+
+    - bash: |
+        set -e
+
+        echo "$HARBOR_PASSWORD" | docker login \
+          "$HARBOR_URL" \
+          --username "$HARBOR_USERNAME" \
+          --password-stdin
+
+        docker build \
+          -f Dockerfile \
+          -t "$(IMAGE)" \
+          .
+
+        echo "Docker image built successfully"
+
+      env:
+        HARBOR_USERNAME: $(HARBOR_USERNAME)
+        HARBOR_PASSWORD: $(HARBOR_PASSWORD)
+
+      displayName: "Build Docker Image"
+
+    # -------------------------------------------------
+    # 6. CONTAINER IMAGE SCANNING - TRIVY
+    # -------------------------------------------------
+
+    - bash: |
+        docker run --rm \
+          -v /var/run/docker.sock:/var/run/docker.sock \
+          -v "$(Build.SourcesDirectory):/src" \
+          aquasec/trivy:0.58.1 \
+          image \
+          --severity HIGH,CRITICAL \
+          --exit-code 1 \
+          --format json \
+          --output /src/reports/trivy-image.json \
+          "$(IMAGE)"
+      displayName: "Container Security - Trivy"
+
+    # -------------------------------------------------
+    # 7. GENERATE SBOM - SYFT
+    # -------------------------------------------------
+
+    - bash: |
+        docker run --rm \
+          -v /var/run/docker.sock:/var/run/docker.sock \
+          -v "$(Build.SourcesDirectory):/src" \
+          anchore/syft:v1.18.1 \
+          "docker:$(IMAGE)" \
+          -o cyclonedx-json=/src/reports/sbom.cdx.json
+      displayName: "Generate SBOM - Syft"
+
+    # -------------------------------------------------
+    # 8. SBOM VULNERABILITY SCAN - GRYPE
+    # -------------------------------------------------
+
+    - bash: |
+        set +e
+
+        docker run --rm \
+          -v "$(Build.SourcesDirectory):/src" \
+          anchore/grype:v0.86.1 \
+          sbom:/src/reports/sbom.cdx.json \
+          --fail-on high \
+          -o json \
+          > "$(Build.SourcesDirectory)/reports/grype.json"
+
+        RC=$?
+
+        if [ "$RC" -ne 0 ]; then
+          echo "Grype found vulnerabilities or encountered an error"
+          exit 1
+        fi
+      displayName: "SBOM Scan - Grype"
+
+    # -------------------------------------------------
+    # 9. COSIGN KEY DOWNLOAD
+    # -------------------------------------------------
+
+    - task: DownloadSecureFile@1
+      name: cosignKey
+      displayName: "Download Cosign Private Key"
+      inputs:
+        secureFile: cosign.key
+
+    # -------------------------------------------------
+    # 10. PUSH IMAGE TO HARBOR + SIGN IMAGE
+    # -------------------------------------------------
+
+    - bash: |
+        set -e
+
+        echo "$HARBOR_PASSWORD" | docker login \
+          "$HARBOR_URL" \
+          --username "$HARBOR_USERNAME" \
+          --password-stdin
+
+        docker push "$(IMAGE)"
+
+        docker run --rm \
+          -e COSIGN_PASSWORD \
+          -v "$(cosignKey.secureFilePath):/cosign.key:ro" \
+          -v "$HOME/.docker/config.json:/root/.docker/config.json:ro" \
+          gcr.io/projectsigstore/cosign:v2.4.1 \
+          sign \
+          --yes \
+          --key /cosign.key \
+          "$(IMAGE)"
+
+        echo "Image pushed and signed successfully"
+
+        docker logout "$HARBOR_URL"
+
+      env:
+        HARBOR_USERNAME: $(HARBOR_USERNAME)
+        HARBOR_PASSWORD: $(HARBOR_PASSWORD)
+        COSIGN_PASSWORD: $(COSIGN_PASSWORD)
+
+      displayName: "Push to Harbor and Sign with Cosign"
+
+    # -------------------------------------------------
+    # 11. PUBLISH SECURITY REPORTS
+    # -------------------------------------------------
+
+    - task: PublishPipelineArtifact@1
+      displayName: "Publish DevSecOps Reports"
+      condition: always()
+      inputs:
+        targetPath: "$(Build.SourcesDirectory)/reports"
+        artifact: "DevSecOps-Reports"
+
+# =====================================================
+# STAGE 2: PRODUCTION APPROVAL + UPDATE GITOPS
+# =====================================================
+
+- stage: Update_GitOps
+  displayName: "Production GitOps Deployment"
+
+  dependsOn: Build_Secure
+
+  condition: |
+    and(
+      succeeded(),
+      eq(variables['Build.SourceBranch'], 'refs/heads/master')
+    )
+
+  jobs:
+
+  - deployment: UpdateProduction
+    displayName: "Update Production Image"
+
+    environment: production
+
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+
+          # -------------------------------------------
+          # 12. CHECKOUT GITOPS REPOSITORY
+          # -------------------------------------------
+
+          - checkout: gitops
+            persistCredentials: true
+            path: s/gitops
+
+          # -------------------------------------------
+          # 13. UPDATE IMAGE TAG
+          # -------------------------------------------
+
+          - bash: |
+              set -e
+
+              cd "$(Pipeline.Workspace)/s/gitops"
+
+              VALUES_FILE="deploy/helm/values-production.yaml"
+
+              if [ ! -f "$VALUES_FILE" ]; then
+                echo "GitOps values file not found"
+                exit 1
+              fi
+
+              sed -i -E \
+                "s|^([[:space:]]*tag:[[:space:]]*).*$|\1\"$(IMAGE_TAG)\"|" \
+                "$VALUES_FILE"
+
+              git config user.email "azure-pipelines@local"
+              git config user.name "Azure DevOps Pipeline"
+
+              git add "$VALUES_FILE"
+
+              if git diff --cached --quiet; then
+                echo "No GitOps changes detected"
+                exit 0
+              fi
+
+              git commit -m "Deploy production image $(IMAGE_TAG)"
+
+              git push origin HEAD:main
+
+            displayName: "Update GitOps Repository"
+
+          # -------------------------------------------
+          # 14. ARGO CD RECONCILIATION
+          # -------------------------------------------
+
+          - bash: |
+              echo "GitOps repository updated."
+              echo "Argo CD should detect the new commit."
+              echo "Argo CD will reconcile the AKS workload."
+            displayName: "Notify GitOps Deployment Completion"
