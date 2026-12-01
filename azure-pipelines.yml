@@ -4,7 +4,7 @@ trigger:
 
 pool:
   # Dùng self-hosted agent để có thể truy cập Harbor nội bộ nếu cần.
-  name: DevSecOps-Lab
+  name: Default
 
 variables:
   IMAGE_NAME: flowershop
