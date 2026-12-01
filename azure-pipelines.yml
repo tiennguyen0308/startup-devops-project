@@ -15,15 +15,6 @@ pool:
 # -> Sign -> Harbor -> Approval -> GitOps -> Argo CD
 # =====================================================
 
-variables:
-- group: vg-devsecops
-
-- name: IMAGE_REPOSITORY
-  value: flowershop
-
-- name: GITOPS_BRANCH
-  value: main
-
 
 stages:
 
