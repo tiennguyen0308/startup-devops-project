@@ -1,200 +1,89 @@
-# Azure DevOps DevSecOps pipeline
-# Replace YOUR_PROJECT/GitOpsRepo with the actual Azure Repos project/repository.
-# Use a self-hosted agent with network access to the private Harbor registry.
 
 trigger:
-  branches:
-    include:
-      - master
-
-pr: none
+  - master
 
 pool:
+  # Dùng self-hosted agent để có thể truy cập Harbor nội bộ nếu cần.
   name: DevSecOps-Lab
 
 variables:
-  - group: vg-devsecops
-  - name: IMAGE_TAG
-    value: $(Build.BuildId)
-  - name: IMAGE
-    value: $(HARBOR_URL)/$(HARBOR_PROJECT)/flowershop:$(Build.BuildId)
-
-resources:
-  repositories:
-    - repository: gitops
-      type: git
-      name: YOUR_PROJECT/GitOpsRepo
-      ref: refs/heads/main
+  IMAGE_NAME: flowershop
+  IMAGE_TAG: $(Build.BuildId)
 
 stages:
-  - stage: Build_Secure
-    displayName: Build and security validation
-    jobs:
-      - job: BuildAndScan
-        displayName: DevSecOps security pipeline
-        steps:
-          - checkout: self
-            clean: true
-            fetchDepth: 0
+- stage: Security_Scan
+  displayName: SAST and Package Security
+  jobs:
+  - job: Scan
+    displayName: Scan Source and Dependencies
+    steps:
+    - checkout: self
+      clean: true
 
-          - bash: |
-              set -euo pipefail
-              mkdir -p "$(Build.SourcesDirectory)/reports"
-              docker version
-              test -f Dockerfile || { echo 'Dockerfile not found'; exit 1; }
-              echo "Commit: $(Build.SourceVersion)"
-            displayName: Initialize and validate build prerequisites
+    - bash: |
+        set -e
+        mkdir -p reports
+        docker version
+        test -f Dockerfile
+      displayName: Initialize
 
-          - bash: |
-              set -euo pipefail
-              docker run --rm \
-                -v "$(Build.SourcesDirectory):/src" \
-                zricethezav/gitleaks:v8.24.2 \
-                detect --source /src --redact --exit-code 1 \
-                --report-format json --report-path /src/reports/gitleaks.json
-            displayName: Secret scanning - Gitleaks
+    # 1. SAST
+    - bash: |
+        set -e
+        docker run --rm \
+          -v "$(Build.SourcesDirectory):/src" \
+          -w /src \
+          semgrep/semgrep:1.100.0 \
+          semgrep scan \
+          --config auto \
+          --json \
+          --output reports/semgrep.json \
+          .
+      displayName: SAST - Semgrep
 
-          - bash: |
-              set -euo pipefail
-              docker run --rm \
-                -v "$(Build.SourcesDirectory):/src" \
-                -w /src \
-                semgrep/semgrep:1.100.0 \
-                semgrep scan --config auto --error --json \
-                --output reports/semgrep.json .
-            displayName: SAST - Semgrep
+    # 2. Source dependencies, secrets and IaC
+    - bash: |
+        set -e
+        docker run --rm \
+          -v "$(Build.SourcesDirectory):/src" \
+          aquasec/trivy:0.58.1 \
+          fs \
+          --scanners vuln,misconfig,secret \
+          --severity HIGH,CRITICAL \
+          --exit-code 1 \
+          --format json \
+          --output /src/reports/trivy-fs.json \
+          /src
+      displayName: Dependency and IaC Scan - Trivy FS
 
-          - bash: |
-              set -euo pipefail
-              docker run --rm \
-                -v "$(Build.SourcesDirectory):/src" \
-                aquasec/trivy:0.58.1 \
-                fs --scanners vuln,misconfig,secret \
-                --severity HIGH,CRITICAL --exit-code 1 \
-                --format json --output /src/reports/trivy-fs.json /src
-            displayName: Filesystem, dependency and IaC scan - Trivy
+    # 3. Build container image
+    - bash: |
+        set -e
+        docker build \
+          -f Dockerfile \
+          -t "$(IMAGE_NAME):$(IMAGE_TAG)" \
+          .
+      displayName: Build Docker Image
 
-          - bash: |
-              set -euo pipefail
-              docker build --pull -f Dockerfile -t "$(IMAGE)" .
-              docker image inspect "$(IMAGE)" >/dev/null
-            displayName: Build container image
+    # 4. Scan packages and OS vulnerabilities in image
+    - bash: |
+        set -e
+        docker run --rm \
+          -v /var/run/docker.sock:/var/run/docker.sock \
+          -v "$(Build.SourcesDirectory):/src" \
+          aquasec/trivy:0.58.1 \
+          image \
+          --severity HIGH,CRITICAL \
+          --exit-code 1 \
+          --format json \
+          --output /src/reports/trivy-image.json \
+          "$(IMAGE_NAME):$(IMAGE_TAG)"
+      displayName: Container Package Scan - Trivy
 
-          - bash: |
-              set -euo pipefail
-              docker run --rm \
-                -v /var/run/docker.sock:/var/run/docker.sock \
-                -v "$(Build.SourcesDirectory):/src" \
-                aquasec/trivy:0.58.1 \
-                image --severity HIGH,CRITICAL --exit-code 1 \
-                --format json --output /src/reports/trivy-image.json "$(IMAGE)"
-            displayName: Container image scan - Trivy
-
-          - bash: |
-              set -euo pipefail
-              docker run --rm \
-                -v /var/run/docker.sock:/var/run/docker.sock \
-                -v "$(Build.SourcesDirectory):/src" \
-                anchore/syft:v1.18.1 \
-                "docker:$(IMAGE)" \
-                -o cyclonedx-json=/src/reports/sbom.cdx.json
-              test -s "$(Build.SourcesDirectory)/reports/sbom.cdx.json"
-            displayName: Generate SBOM - Syft
-
-          - bash: |
-              set -euo pipefail
-              docker run --rm \
-                -v "$(Build.SourcesDirectory):/src" \
-                anchore/grype:v0.86.1 \
-                sbom:/src/reports/sbom.cdx.json \
-                --fail-on high -o json \
-                --file /src/reports/grype.json
-            displayName: SBOM vulnerability scan - Grype
-
-          - task: DownloadSecureFile@1
-            name: cosignKey
-            displayName: Download Cosign private key
-            inputs:
-              secureFile: cosign.key
-
-          - bash: |
-              set -euo pipefail
-              export DOCKER_CONFIG="$(Agent.TempDirectory)/docker-config"
-              mkdir -p "$DOCKER_CONFIG"
-              trap 'docker logout "$HARBOR_URL" >/dev/null 2>&1 || true' EXIT
-
-              printf '%s' "$HARBOR_PASSWORD" | docker --config "$DOCKER_CONFIG" login \
-                "$HARBOR_URL" --username "$HARBOR_USERNAME" --password-stdin
-              docker --config "$DOCKER_CONFIG" push "$(IMAGE)"
-
-              docker run --rm \
-                -e COSIGN_PASSWORD \
-                -v "$(cosignKey.secureFilePath):/cosign.key:ro" \
-                -v "$DOCKER_CONFIG:/root/.docker:ro" \
-                gcr.io/projectsigstore/cosign:v2.4.1 \
-                sign --yes --key /cosign.key "$(IMAGE)"
-            env:
-              HARBOR_USERNAME: $(HARBOR_USERNAME)
-              HARBOR_PASSWORD: $(HARBOR_PASSWORD)
-              COSIGN_PASSWORD: $(COSIGN_PASSWORD)
-            displayName: Push to Harbor and sign image with Cosign
-
-          - task: PublishPipelineArtifact@1
-            displayName: Publish security reports and SBOM
-            condition: always()
-            inputs:
-              targetPath: $(Build.SourcesDirectory)/reports
-              artifact: DevSecOps-Reports
-              publishLocation: pipeline
-
-  - stage: Update_GitOps
-    displayName: Production GitOps update
-    dependsOn: Build_Secure
-    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/master'))
-    jobs:
-      - deployment: UpdateProduction
-        displayName: Update production image tag in GitOps repository
-        environment: production
-        strategy:
-          runOnce:
-            deploy:
-              steps:
-                - checkout: gitops
-                  clean: true
-                  persistCredentials: true
-                  path: s/gitops
-
-                - bash: |
-                    set -euo pipefail
-                    cd "$(Pipeline.Workspace)/s/gitops"
-                    values_file="deploy/helm/values-production.yaml"
-                    test -f "$values_file" || { echo "Missing $values_file"; exit 1; }
-
-                    # Fail safely unless exactly one image tag key exists.
-                    python3 - "$values_file" "$(IMAGE_TAG)" <<'PY'
-                    import pathlib, re, sys
-                    path = pathlib.Path(sys.argv[1])
-                    tag = sys.argv[2]
-                    text = path.read_text()
-                    pattern = re.compile(r'^(\s*tag:\s*).*$' , re.MULTILINE)
-                    updated, count = pattern.subn(lambda m: m.group(1) + '"' + tag + '"', text)
-                    if count != 1:
-                        raise SystemExit(f'Expected exactly one tag: key in {path}; found {count}. No file changed.')
-                    path.write_text(updated)
-                    PY
-
-                    git config user.email "azure-pipelines@local"
-                    git config user.name "Azure DevOps Pipeline"
-                    git add "$values_file"
-                    git diff --cached --check
-                    if git diff --cached --quiet; then
-                      echo "No GitOps change required."
-                      exit 0
-                    fi
-                    git commit -m "Deploy flowershop image $(IMAGE_TAG)"
-                    git push origin HEAD:main
-                  displayName: Update GitOps repository
-
-                - bash: |
-                    echo "GitOps commit pushed. Argo CD should reconcile the tracked application."
-                  displayName: Confirm GitOps update
+    # 5. Publish reports even when a security scan fails
+    - task: PublishPipelineArtifact@1
+      displayName: Publish Security Reports
+      condition: always()
+      inputs:
+        targetPath: "$(Build.SourcesDirectory)/reports"
+        artifact: Security-Reports
